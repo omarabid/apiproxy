@@ -16,5 +16,5 @@ tokio = { version = "=1.54.1", features = [
     "time",
 ] }
 axum = "=0.8.9"
-reqwest = { version = "=0.13.5", features = ["stream"] }
+reqwest = { version = "=0.13.5", features = ["stream", "socks"] }
 thiserror = "=2.0.21"

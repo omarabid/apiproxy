@@ -33,6 +33,9 @@ pub struct Route {
     pub key: String,
     /// Upstream URL requests under [`Route::key`] are proxied to.
     pub url: String,
+    /// Optional upstream proxy, e.g. `socks5://127.0.0.1:1080`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl Default for Config {
@@ -103,15 +106,19 @@ fn mutate(path: &str, f: impl FnOnce(&mut Config)) -> Result<()> {
 }
 
 /// Registers (or replaces) a route under `key`, then saves.
-pub fn add(path: &str, url: &str, key: &str) -> Result<()> {
+pub fn add(path: &str, url: &str, key: &str, proxy: Option<&str>) -> Result<()> {
     let mut cfg = load(path)?;
     cfg.routes.retain(|r| r.key != key);
     cfg.routes.push(Route {
         key: key.to_owned(),
         url: url.to_owned(),
+        proxy: proxy.map(str::to_owned),
     });
     save(path, &cfg)?;
-    println!("added {key} -> {url}");
+    match proxy {
+        Some(proxy) => println!("added {key} -> {url} via {proxy}"),
+        None => println!("added {key} -> {url}"),
+    }
     Ok(())
 }
 
@@ -129,12 +136,15 @@ pub fn remove(path: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Prints each route as `origin/key -> url`.
+/// Prints each route as `origin/key -> url [via proxy]`.
 pub fn list(path: &str) -> Result<()> {
     let cfg = load(path)?;
     let origin = cfg.origin();
     for r in &cfg.routes {
-        println!("{origin}/{} -> {}", r.key, r.url);
+        match &r.proxy {
+            Some(proxy) => println!("{origin}/{} -> {} via {}", r.key, r.url, proxy),
+            None => println!("{origin}/{} -> {}", r.key, r.url),
+        }
     }
     Ok(())
 }

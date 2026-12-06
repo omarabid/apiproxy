@@ -1,11 +1,10 @@
 //! HTTP proxying.
 //!
-//! Serves the configured hostname/IP/port, watching the config file for
-//! route changes and forwarding requests to the longest-matching upstream.
+//! Serves the configured hostname/IP/port, forwarding requests to the
+//! longest-matching upstream. Routes are loaded once at startup.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 
 use axum::{
     body::Body,
@@ -14,7 +13,6 @@ use axum::{
     response::Response,
     Router,
 };
-use tokio::sync::RwLock;
 
 use crate::config::{self, Config, Route};
 use crate::error::{Error, Result};
@@ -23,28 +21,42 @@ use crate::hosts;
 /// Maximum proxied request body size, in bytes.
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
-/// Shared state held by the [`proxy`] handler.
+/// State held by the [`proxy`] handler, loaded once at startup.
 #[derive(Clone)]
 struct AppState {
-    client: reqwest::Client,
-    routes: Arc<RwLock<Vec<Route>>>,
+    routes: Vec<Route>,
+    clients: HashMap<Option<String>, reqwest::Client>,
+}
+
+impl AppState {
+    fn new(routes: Vec<Route>) -> Result<Self> {
+        Ok(Self {
+            clients: build_clients(&routes)?,
+            routes,
+        })
+    }
+
+    /// Returns the client for `proxy`, falling back to the default (no-proxy) client.
+    fn client_for(&self, proxy: &Option<String>) -> reqwest::Client {
+        self.clients
+            .get(proxy)
+            .or_else(|| self.clients.get(&None))
+            .cloned()
+            .expect("default client is always present")
+    }
 }
 
 /// Starts the proxy: loads config, applies `/etc/hosts`, binds, and serves.
 pub async fn run(path: &str) -> Result<()> {
     let cfg = load_or_create_config(path)?;
     hosts::apply(&cfg.hostname, &cfg.bind_ip)?;
+    let origin = cfg.origin();
 
-    let routes = Arc::new(RwLock::new(cfg.routes.clone()));
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-
-    tokio::spawn(watch(path.to_owned(), routes.clone()));
+    let state = AppState::new(cfg.routes)?;
 
     let app = Router::new()
         .fallback(proxy)
-        .with_state(AppState { client, routes });
+        .with_state(state);
 
     let ip: std::net::IpAddr = cfg.bind_ip.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     let addr = SocketAddr::from((ip, cfg.port));
@@ -76,7 +88,7 @@ pub async fn run(path: &str) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    println!("serving on {}", cfg.origin());
+    println!("serving on {}", origin);
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -91,20 +103,26 @@ fn load_or_create_config(path: &str) -> Result<Config> {
     config::load(path)
 }
 
-/// Polls `path` once per second, reloading routes when its mtime changes.
-async fn watch(path: String, routes: Arc<RwLock<Vec<Route>>>) {
-    let mut last = SystemTime::UNIX_EPOCH;
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified())
-            && modified != last
-        {
-            last = modified;
-            if let Ok(cfg) = config::load(&path) {
-                *routes.write().await = cfg.routes;
-            }
+/// Builds a reqwest client per distinct route proxy, plus a default (no-proxy) client.
+fn build_clients(routes: &[Route]) -> Result<HashMap<Option<String>, reqwest::Client>> {
+    let mut clients = HashMap::new();
+    clients.insert(None, build_client(None)?);
+    for route in routes {
+        let proxy = route.proxy.clone();
+        if proxy.is_some() && !clients.contains_key(&proxy) {
+            clients.insert(proxy.clone(), build_client(proxy.as_deref())?);
         }
     }
+    Ok(clients)
+}
+
+/// Builds a reqwest client, optionally routing requests through `proxy`.
+fn build_client(proxy: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(url) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(url)?);
+    }
+    Ok(builder.build()?)
 }
 
 /// Finds the route with the longest matching key prefix and the remainder.
@@ -171,20 +189,19 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Result<Response> 
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
 
-    let target = {
-        let routes = state.routes.read().await;
-        match find_route(&routes, &path) {
-            Some((route, remainder)) => build_target(&route.url, &remainder, query.as_deref()),
-            None => return Err(Error::NotFound),
-        }
+    let (target, client) = match find_route(&state.routes, &path) {
+        Some((route, remainder)) => (
+            build_target(&route.url, &remainder, query.as_deref()),
+            state.client_for(&route.proxy),
+        ),
+        None => return Err(Error::NotFound),
     };
 
     let headers = strip_hop_by_hop(req.headers());
 
     let body = axum::body::to_bytes(req.into_body(), MAX_BODY).await?;
 
-    let resp = state
-        .client
+    let resp = client
         .request(method, &target)
         .headers(headers)
         .body(body)

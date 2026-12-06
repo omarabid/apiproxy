@@ -24,7 +24,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Register an API URL under a key
-    Add { url: String, key: String },
+    Add {
+        url: String,
+        key: String,
+        /// Optional upstream proxy for this route
+        #[arg(long)]
+        proxy: Option<String>,
+    },
     /// Remove a key
     Rm { key: String },
     /// List keys
@@ -52,7 +58,7 @@ enum ConfigAction {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Add { url, key } => config::add(&cli.config, &url, &key)?,
+        Command::Add { url, key, proxy } => config::add(&cli.config, &url, &key, proxy.as_deref())?,
         Command::Rm { key } => config::remove(&cli.config, &key)?,
         Command::Ls => config::list(&cli.config)?,
         Command::Serve => serve::run(&cli.config).await?,
